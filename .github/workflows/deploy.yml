@@ -1,0 +1,68 @@
+name: Deploy ITCH Engine - Production
+
+on:
+  push:
+    branches: [ prod ]           # Triggers the deployment only when code is pushed to the production branch
+  workflow_dispatch:             # Allows you to manually trigger the deployment from the GitHub UI
+
+jobs:
+  deploy:
+    runs-on: self-hosted         # Runs the build on your own high-performance monitor server for speed and security
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4 # Downloads the latest source code from the repository to the runner
+
+      - name: Build and Restart
+        run: |
+          # 1. Sync and Force Overwrite
+          sudo /usr/bin/chown -R deployer:deployer /bdtask/itch # Fixes ownership so the deployer user can modify project files
+          rsync -avz --delete --ignore-times --no-perms --no-owner --no-group \ # Syncs files while ignoring local OS metadata
+            --exclude '.git' \            # Prevents syncing heavy Git history to the production folder
+            --exclude 'config.yml' \      # Protects the production database credentials from being overwritten
+            --exclude 'logs/' \           # Ensures existing trade logs are not deleted during the update
+            --exclude '*.log' \           # Filters out temporary log files from the sync process
+            --exclude '*.csv' \           # Protects historical data files from being wiped out
+            . /bdtask/itch/               # Executes the sync from the runner workspace to the app directory
+
+          # 2. Forced Clean Build
+          cd /bdtask/itch                 # Moves into the project directory on the server
+          rm -rf build && mkdir build && cd build # Wipes old build data to prevent C++ link errors and creates a fresh build space
+
+          echo "--- RUNNING CMAKE ---"
+          cmake .. -DCMAKE_BUILD_TYPE=Release || { echo "CMake failed"; exit 1; } # Configures the C++ project for maximum execution speed
+
+          echo "--- RUNNING MAKE ---"
+          make -j2 || { echo "Make failed"; exit 1; } # Compiles the code using 2 CPU cores to manage server load during trading
+
+          # 3. Path Alignment (The fix for the 'Same File' error)
+          echo "Finding the compiled binary..."
+          ACTUAL_PATH=$(find . -maxdepth 3 -name "itch" -type f -executable | head -n 1) # Locates the new binary anywhere in the build tree
+          
+          if [ -z "$ACTUAL_PATH" ]; then
+            echo "ERROR: Binary 'itch' not found after compilation!" # Stops the script if the compiler failed to produce a file
+            exit 1
+          fi
+          
+          # Use readlink to get absolute paths for comparison
+          ABS_ACTUAL=$(readlink -f "$ACTUAL_PATH") # Resolves the full system path of the newly built binary
+          ABS_DEST="/bdtask/itch/build/itch"       # Defines the target path where systemd expects the binary
+          
+          echo "Binary found at: $ABS_ACTUAL"
+          
+          if [ "$ABS_ACTUAL" != "$ABS_DEST" ]; then
+            echo "Moving binary to $ABS_DEST"
+            cp "$ABS_ACTUAL" "$ABS_DEST"          # Only copies the file if it is not already at the destination
+          else
+            echo "Success: Binary is already in the correct location. Skipping cp to avoid error." # Prevents the 'same file' copy error
+          fi
+          
+          chmod +x "$ABS_DEST"                    # Ensures the Linux kernel has permission to run the binary as a program
+
+          # 4. Restart (Authorized by Visudo)
+          sudo /usr/bin/systemctl restart itch    # Gracefully restarts the engine to load the new code without a password prompt
+
+      - name: Verify Service Status
+        run: |
+          sleep 5                                 # Waits for the engine to attempt database and socket connections
+          systemctl status itch --no-pager        # Displays the final health status and recent logs to confirm success
